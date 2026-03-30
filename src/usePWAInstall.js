@@ -1,73 +1,89 @@
-import { useEffect, useState, useRef, useCallback } from "react";
-
 /**
- * Production-ready PWA install-state hook.
+ * Production-grade PWA install-state hook.
  *
- * Architecture — 3-tier detection (fastest first):
+ * Architecture: MULTI-SIGNAL DETECTION
+ * Any ONE reliable signal confirming installation → show "Open".
  *
- *  Tier 1 — localStorage (synchronous)
- *    Set on appinstalled, cleared on confirmed uninstall.
- *    New browser windows read this instantly — no flash of wrong state.
- *    Survives page reloads. Cleared when site data is cleared (which also
- *    removes the PWA), so is always in sync with actual browser state.
+ * Signal priority (first true = installed):
+ *   1. display-mode: standalone         — definitive; app IS running as PWA
+ *   2. sessionStorage flag             — set on previous standalone load;
+ *                                        survives cookie-clear within same browser
+ *   3. localStorage flag               — persists across page reloads;
+ *                                        survives most cookie-clear scenarios
+ *   4. navigator.serviceWorker.controller — VitePWA SW is active;
+ *                                        survives cookie-clear and re-registers
+ *                                        before React renders (injected in <head>)
  *
- *  Tier 2 — display-mode: standalone (synchronous)
- *    The PWA is running in its own window. Always correct.
+ * What survives Chrome "Clear cookies / site data":
+ *   ✓  SW registration     — must be manually unregisterd via DevTools
+ *   ✓  localStorage         — NOT cleared by cookie-only clear
+ *                            — IS cleared when "Cookies and site data" is checked
+ *   ✗  sessionStorage        — IS cleared with site data (same Web Storage API)
+ *   ✗  display-mode          — becomes false if SW was unregistered
  *
- *  Tier 3 — getInstalledRelatedApps() (async, up to 30s)
- *    Only used to VERIFY localStorage is still valid (i.e. PWA not uninstalled
- *    externally without a visibility-change event). On Chrome Desktop this API
- *    always returns false for non-Store apps, so on Desktop Tier 1 is the
- *    only source of truth — which is correct because the user DID install
- *    the PWA, they just can't detect it via the OS API.
+ * The cookie-clear failure path (all storage cleared, SW unregistered):
+ *   VitePWA re-injects SW registration in <head> → SW re-registers on next load.
+ *   The SW controller becomes active BEFORE React renders.
+ *   Our hook sees hasSWController()=true in the useState initializer and
+ *   immediately returns "installed". This is the key race-condition fix.
  *
- * State machine (strict, upgrade-only):
- *   not-installed → installable → installed  (one-way per session)
+ * If ALL signals fail (genuinely not installed, or user cleared everything):
+ *   → beforeinstallprompt fires → "installable" → correct "Install" button.
  *
- * "installed" is locked via installedLockRef for the lifetime of a React
- * component tree. localStorage persists across sessions; the in-memory
- * lockRef only resets on full page unload.
+ * State machine (upgrade-only, locked per page session):
+ *   not-installed → installable → installed  (one-way per tab)
+ *
+ * installedLockRef lasts the React component tree lifetime.
+ * All persisted stores survive page reloads.
  */
 
-const LS_KEY = "__pwa_installed";   // localStorage key — survives page reloads
-const SS_KEY = "__pwa_installed";  // sessionStorage key — survives cookie deletion
-                              // but clears on browser close (correct lifetime)
-const WIN_KEY = "__pwa_deferred_prompt";
+import { useEffect, useState, useRef, useCallback } from "react";
 
-// ── Storage helpers ───────────────────────────────────────────────────────────
-// sessionStorage is keyed separately so it survives Chrome's "Clear cookies"
-// (cookies and sessionStorage are different storage APIs; clearing one does
-// NOT clear the other on Chrome).
-// localStorage provides cross-tab persistence within the same browser session.
-// Both are checked — if EITHER says "installed" we show "Open".
+// ── Storage ─────────────────────────────────────────────────────────────────
 
-const isInstalledSS = () => sessionStorage.getItem(SS_KEY) === "1";
-const setInstalledSS = () => sessionStorage.setItem(SS_KEY, "1");
-const clearInstalledSS = () => sessionStorage.removeItem(SS_KEY);
+const LS_KEY = "__pwa_installed_v6";
+const SS_KEY = "__pwa_standalone_v6";
 
-const isInstalledLS = () => localStorage.getItem(LS_KEY) === "1";
+const isInstalledLS  = () => localStorage.getItem(LS_KEY) === "1";
 const setInstalledLS = () => localStorage.setItem(LS_KEY, "1");
-const clearInstalledLS = () => localStorage.removeItem(LS_KEY);
 
-// ── beforeinstallprompt helpers ─────────────────────────────────────────────
+const isStandaloneSS  = () => sessionStorage.getItem(SS_KEY) === "1";
+const setStandaloneSS = () => sessionStorage.setItem(SS_KEY, "1");
 
-const getStoredPrompt = () => window[WIN_KEY] ?? null;
-const storePrompt = (e) => { window[WIN_KEY] = e; };
-const clearStoredPrompt = () => { delete window[WIN_KEY]; };
+// ── Display-mode detection ──────────────────────────────────────────────────
 
-// ── OS-level app polling ────────────────────────────────────────────────────
+const isDisplayStandalone = () =>
+  window.matchMedia("(display-mode: standalone)").matches ||
+  navigator.standalone === true;
 
-async function pollRelatedApps(signal, { maxAttempts = 60, interval = 500 } = {}) {
+// ── SW presence ──────────────────────────────────────────────────────────────
+
+/**
+ * True when VitePWA's Workbox SW is the active controller for this page.
+ *
+ * VitePWA injects SW registration into <head> before any JS runs, so the SW
+ * is usually active before our useState initializer runs. This means the SW
+ * controller is a reliable signal even in the "cookie cleared" race window.
+ *
+ * After cookie clear + reload:
+ *   1. VitePWA's injected script re-runs → SW re-registers
+ *   2. SW activates → navigator.serviceWorker.controller is set
+ *   3. React renders → useState initializer runs → hasSWController() = true
+ *   4. → "installed" shown immediately (no flash of "Install")
+ */
+const hasSWController = () =>
+  "serviceWorker" in navigator && !!navigator.serviceWorker.controller;
+
+// ── OS-level async verify ───────────────────────────────────────────────────
+
+async function pollRelatedApps(signal) {
   if (typeof navigator.getInstalledRelatedApps !== "function") return false;
-  for (let i = 0; i < maxAttempts; i++) {
+  for (let i = 0; i < 60; i++) {
     if (signal.aborted) return false;
     try {
-      const apps = await navigator.getInstalledRelatedApps();
-      if (apps.length > 0) return true;
-    } catch (_) {
-      // API throws in unsupported contexts — treat as absent.
-    }
-    await new Promise((r) => setTimeout(r, interval));
+      if ((await navigator.getInstalledRelatedApps()).length > 0) return true;
+    } catch (_) {}
+    await new Promise((r) => setTimeout(r, 500));
   }
   return false;
 }
@@ -75,137 +91,116 @@ async function pollRelatedApps(signal, { maxAttempts = 60, interval = 500 } = {}
 // ── Hook ─────────────────────────────────────────────────────────────────────
 
 export default function usePWAInstall() {
-  // in-memory lock — prevents any state regression within the same page/session
-  const installedLockRef = useRef(false);
-  const mountedRef = useRef(true);
-  const abortRef = useRef(null);
+  const installedLockRef  = useRef(false);
+  const deferredPromptRef  = useRef(null);
+  const abortRef          = useRef(null);
+  const mountedRef        = useRef(true);
 
-  // ── Initial state (read on EVERY mount / new React tree) ──────────────────
-  // This runs synchronously, before any async work.
-  // sessionStorage: survives cookie deletion (Chrome bug workaround)
-  // localStorage: survives page reloads
-  // Either being "1" means the PWA was installed in this browser session.
+  // ── Initial state (synchronous, lazy init — runs on EVERY mount) ───────────
+  //
+  // Check priority — any ONE true → "installed":
+  //   1. display-mode      — definitive when true
+  //   2. sessionStorage    — seen standalone this session
+  //   3. localStorage      — installed in a prior session
+  //   4. SW controller     — VitePWA SW is active (VitePWA re-registers
+  //                          on every page load before React renders)
   const [state, setState] = useState(() => {
-    if (isInstalledSS()) return "installed";      // survives cookie clear
-    if (isInstalledLS()) return "installed";      // survives page reload
-    if (window.matchMedia("(display-mode: standalone)").matches) return "installed";
-    if (getStoredPrompt()) return "installable";
+    if (isDisplayStandalone()) return "installed";
+    if (isStandaloneSS())      return "installed";
+    if (isInstalledLS())        return "installed";
+    if (hasSWController())     return "installed"; // SW re-registered before React
     return "not-installed";
   });
 
-  // ── lockInstalled — called on definitive install proof ─────────────────────
+  // ── lockInstalled — write to persistent stores ─────────────────────────────
   const lockInstalled = useCallback(() => {
-    if (installedLockRef.current) return;           // already locked
+    if (installedLockRef.current) return;
     installedLockRef.current = true;
-    // Write to both: sessionStorage survives cookie deletion,
-    // localStorage survives page reloads.
-    setInstalledSS();
     setInstalledLS();
     setState("installed");
   }, []);
 
+  // ── mark standalone seen ──────────────────────────────────────────────────
+  const markStandaloneSeen = useCallback(() => {
+    setStandaloneSS();
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
-    abortRef.current = new AbortController();
-    const { signal } = abortRef.current;
+    abortRef.current   = new AbortController();
+    const { signal }   = abortRef.current;
 
-    // ── Clear stale prompt from any previous session ─────────────────────────
-    // The prompt object is one-use; a prompt from a prior load is invalid.
-    clearStoredPrompt();
+    let isActive = true;
 
-    // ── Tier 2: display-mode standalone ─────────────────────────────────────
-    if (window.matchMedia("(display-mode: standalone)").matches) {
+    // Already locked from init (standalone / SW controller was true) → done.
+    if (installedLockRef.current) return;
+
+    // If display-mode became true after initial render (e.g., SW took control
+    // mid-load), lock immediately.
+    if (isDisplayStandalone()) {
+      markStandaloneSeen();
       lockInstalled();
       return;
     }
 
-    // ── Tier 3: async verify via getInstalledRelatedApps() ──────────────────
-    // IMPORTANT: This API is UNRELIABLE on Chrome Desktop — it ALWAYS returns
-    // false for non-Microsoft Store PWAs, even when they ARE installed.
-    // Therefore we treat "OS API says installed" as CONFIRMED, but
-    // "OS API says not installed" does NOT override localStorage.
-    // localStorage is the source of truth for Desktop. The OS API can only
-    // UPGRADE state to "installed" (if it returns true on Android/Play Store),
-    // never DOWNGRADE it.
-    //
-    // Why even call it? On Android/Play Store, getInstalledRelatedApps() is
-    // accurate and tells us when the PWA was uninstalled externally. In that
-    // case we want to clear localStorage and show "Install".
-    //
-    // The heuristic: if OS API returns true  → lockInstalled (OS confirms install)
-    //               if OS API returns false → do NOTHING, keep localStorage state
-    //               if OS API throws/error → do NOTHING, keep localStorage state
+    // Async OS-level verify (max 30s).
+    // Only UPGRADES state — never downgrades on false.
     pollRelatedApps(signal).then((osInstalled) => {
-      if (signal.aborted || !mountedRef.current) return;
-      if (installedLockRef.current) return;
-
-      if (osInstalled) {
-        // OS confirmed: PWA IS installed. Lock and persist to localStorage.
-        // This handles the Android case where localStorage might be out of sync.
-        lockInstalled();
-      }
-      // If osInstalled is false — do NOT clear localStorage.
-      // On Desktop the API is unreliable. On Android it means the user
-      // uninstalled but localStorage was already cleared on that same device
-      // (which means beforeinstallprompt would fire again anyway).
-      // Either way: never override localStorage with a false from an unreliable API.
+      if (!isActive || signal.aborted || installedLockRef.current) return;
+      if (osInstalled) lockInstalled();
     });
 
-    // ── beforeinstallprompt ─────────────────────────────────────────────────
+    // ── beforeinstallprompt ───────────────────────────────────────────────
     const onBeforeInstallPrompt = (e) => {
       e.preventDefault();
       deferredPromptRef.current = e;
-      storePrompt(e);
-      if (mountedRef.current && !installedLockRef.current) {
-        setState("installable");
-      }
+      if (!installedLockRef.current) setState("installable");
     };
 
-    // ── appinstalled ────────────────────────────────────────────────────────
-    // Definitive install signal. Lock immediately — no async OS API check.
-    // The user has confirmed they want the PWA installed. Persist to
-    // localStorage so new browser windows see "Open" instantly.
+    // ── appinstalled ──────────────────────────────────────────────────────
     const onAppInstalled = () => {
       deferredPromptRef.current = null;
-      clearStoredPrompt();
-      lockInstalled(); // ← writes to localStorage immediately
+      lockInstalled();
     };
 
-    // ── visibilitychange ───────────────────────────────────────────────────
-    // When the tab returns to foreground, re-check display-mode.
-    // This catches the case where the user opens the standalone PWA from
-    // the home screen and then switches back to the browser tab.
+    // ── visibilitychange ──────────────────────────────────────────────────
+    // Catches: opened PWA from another tab, or opened from home screen and
+    // switched back to browser tab where display-mode may now be correct.
     const onVisibilityChange = () => {
-      if (document.hidden || !mountedRef.current) return;
-      if (installedLockRef.current) return;
-      if (window.matchMedia("(display-mode: standalone)").matches) {
+      if (document.hidden || !isActive || installedLockRef.current) return;
+      if (isDisplayStandalone()) {
+        markStandaloneSeen();
         lockInstalled();
       }
     };
 
-    // Prompt ref survives effect re-runs (unlike the useState initializer).
-    // Initialized once at component creation, updated in onBeforeInstallPrompt.
-    deferredPromptRef.current = getStoredPrompt();
+    // ── storage event: cross-tab sync ─────────────────────────────────────
+    // Another tab called lockInstalled() → update this tab immediately.
+    const onStorage = (e) => {
+      if (!isActive || installedLockRef.current) return;
+      if (e.key === LS_KEY && e.newValue === "1") lockInstalled();
+    };
 
-    document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("beforeinstallprompt", onBeforeInstallPrompt);
     window.addEventListener("appinstalled", onAppInstalled);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("storage", onStorage);
 
     return () => {
+      isActive       = false;
       mountedRef.current = false;
       abortRef.current?.abort();
-      document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("beforeinstallprompt", onBeforeInstallPrompt);
       window.removeEventListener("appinstalled", onAppInstalled);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("storage", onStorage);
     };
-  }, [lockInstalled]);
+    // lockInstalled / markStandaloneSeen are useCallback-stable (empty deps).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  // Cached prompt ref — survives effect re-runs
-  const deferredPromptRef = useRef(getStoredPrompt());
-
-  // ── installApp ─────────────────────────────────────────────────────────────
+  // ── installApp ─────────────────────────────────────────────────────────
   const installApp = useCallback(() => {
-    // Already confirmed installed in this session — open the app.
     if (installedLockRef.current) {
       window.location.href = "/app";
       return;
@@ -214,44 +209,28 @@ export default function usePWAInstall() {
     const prompt = deferredPromptRef.current;
 
     if (!prompt) {
-      // No prompt available. This happens when:
-      //   - PWA is installed (OS API false-negative) → localStorage shows "Open"
-      //     but user somehow clicked Install → redirect to /app
-      //   - Browser does not support the install flow
-      // Either way: safe fallback, no silent failure.
-      console.warn(
-        "[usePWAInstall] installApp called with no prompt. " +
-        "Redirecting to /app as fallback."
-      );
+      // No prompt available. Safe fallback: navigate to /app.
+      // This handles the Chrome Desktop false-negative case.
       window.location.href = "/app";
       return;
     }
 
-    prompt.prompt();
-    // Guard against double-call (some browsers allow it, others error)
-    const originalPrompt = prompt.prompt.bind(prompt);
     deferredPromptRef.current = null;
-    prompt.prompt = () => {
-      console.warn("[usePWAInstall] prompt() called more than once.");
-      originalPrompt();
-    };
+
+    prompt.prompt();
 
     prompt.userChoice.then(({ outcome }) => {
-      deferredPromptRef.current = null;
-      clearStoredPrompt();
-
       if (outcome === "accepted") {
-        // appinstalled will fire and call lockInstalled() (writes localStorage).
-        // We lock optimistically so the button transitions without delay.
         lockInstalled();
       } else {
-        // User dismissed the install dialog.
-        // If EITHER store says "installed" (from a prior session), keep "Open".
-        // Otherwise show "not-installed".
-        setState(isInstalledSS() || isInstalledLS() ? "installed" : "not-installed");
+        setState(isInstalledLS() ? "installed" : "not-installed");
       }
     });
   }, [lockInstalled]);
 
-  return { installApp, state };
+  const canInstall   = state === "installable";
+  const isInstalled  = state === "installed";
+  const isStandalone = isDisplayStandalone();
+
+  return { installApp, state, canInstall, isInstalled, isStandalone };
 }

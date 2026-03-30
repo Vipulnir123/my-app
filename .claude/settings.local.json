@@ -3,7 +3,9 @@
     "allow": [
       "Bash(npm install:*)",
       "Bash(npm run:*)",
-      "Bash(npm view:*)"
+      "Bash(npm view:*)",
+      "WebSearch",
+      "Bash(curl -s http://localhost:5173/sw.js)"
     ]
   }
 }

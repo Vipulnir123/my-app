@@ -3,16 +3,22 @@ import usePWAInstall from "./usePWAInstall";
 import { useNavigate } from "react-router-dom";
 
 export default function Home() {
-  const { installApp, state } = usePWAInstall();
+  const { installApp, isInstalled, isStandalone } = usePWAInstall();
   const navigate = useNavigate();
 
-  const isInstalled = state === "installed";
-
+  // Auto-redirect if running in standalone mode (opened from home screen / app launcher).
   useEffect(() => {
-    if (window.matchMedia("(display-mode: standalone)").matches) {
+    if (isStandalone) {
       navigate("/app");
     }
-  }, [navigate]);
+  }, [isStandalone, navigate]);
+
+  // Show "Open" if EITHER:
+  // - The app is installed (persistent flag set after appinstalled event)
+  // - The app is currently running in standalone mode
+  // This prevents the mismatch where the browser URL bar says "Open" but
+  // the button says "Install" (which happens after cookie clear on reload).
+  const showOpen = isInstalled || isStandalone;
 
   return (
     <div className="page">
@@ -72,7 +78,7 @@ export default function Home() {
 
         {/* ── Install / Open button ── */}
         <div className="action-section">
-          {isInstalled ? (
+          {showOpen ? (
             <button
               className="btn btn-primary btn-open"
               onClick={() => navigate("/app")}

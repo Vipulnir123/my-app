@@ -42,19 +42,11 @@ export default defineConfig({
       devOptions: {
         enabled: false,
       },
-      // VitePWA generates a full Workbox-based SW and injects registration.
-      // No import.meta issues — the SW code is bundled by Vite's build pipeline.
       workbox: {
-        // Navigation: network-first so the shell is always fresh and SPA routes
-        // never 404 offline.
         navigateFallback: "/index.html",
         navigateFallbackDenylist: [/\/api\//],
-
-        // Static assets: cache-first for instant loads, background revalidation
-        // keeps the cache fresh for the next visit.
         runtimeCaching: [
           {
-            // Google Fonts stylesheets — cache for 1 year (they version by URL)
             urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
             handler: "StaleWhileRevalidate",
             options: {
@@ -64,7 +56,6 @@ export default defineConfig({
             },
           },
           {
-            // Google Fonts webfonts — cache-first since they don't change often
             urlPattern: /^https:\/\/fonts\.gstatic\.com\/.*/i,
             handler: "CacheFirst",
             options: {
@@ -74,7 +65,6 @@ export default defineConfig({
             },
           },
           {
-            // Wikimedia images (used in the demo UI)
             urlPattern: /^https:\/\/upload\.wikimedia\.org\/.*/i,
             handler: "CacheFirst",
             options: {
